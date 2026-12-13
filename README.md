@@ -47,8 +47,8 @@ jobs:
                   applicationId 'ai.topazer'
                   minSdk 29
                   targetSdk 34
-                  versionCode 2
-                  versionName '1.1'
+                  versionCode 3
+                  versionName '1.2'
                   ndk { abiFilters 'arm64-v8a' }
               }
               compileOptions {
@@ -122,6 +122,7 @@ jobs:
               private var videoCb: String? = null
               private var modelCb: Pair<String, String>? = null
               private val models by lazy { File(filesDir, "models").apply { mkdirs() } }
+              private val media by lazy { File(cacheDir, "media").apply { mkdirs() } }
 
               private val videoPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
                   val cb = videoCb ?: return@registerForActivityResult
@@ -129,7 +130,7 @@ jobs:
                   if (uri == null) return@registerForActivityResult fail(cb, "cancelled")
                   thread {
                       try {
-                          val f = File(cacheDir, "input.mp4")
+                          val f = File(media, "input.mp4")
                           contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { i.copyTo(it) } }
                           val info = try { JSONObject(Engine.probe(f.path)) } catch (e: Throwable) { JSONObject() }
                           info.put("copiedMB", f.length() / 1048576)
@@ -162,10 +163,13 @@ jobs:
                   } catch (_: Throwable) { }
                   WebView.setWebContentsDebuggingEnabled(true)
                   val loader = WebViewAssetLoader.Builder()
-                      .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this)).build()
+                      .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+                      .addPathHandler("/media/", WebViewAssetLoader.InternalStoragePathHandler(this, media))
+                      .build()
                   web = WebView(this).apply {
                       settings.javaScriptEnabled = true
                       settings.domStorageEnabled = true
+                      settings.mediaPlaybackRequiresUserGesture = false
                       webChromeClient = WebChromeClient()
                       webViewClient = object : WebViewClientCompat() {
                           override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
@@ -251,17 +255,18 @@ jobs:
                       revertCompression = a.optInt("revertCompression", 0), sharpen = a.optInt("sharpen", 0),
                       detailStrength = a.optInt("detailStrength", 100), temporal = a.optInt("temporal", 0),
                       previewSec = a.optInt("previewSec", 0), crf = a.optInt("crf", 18), nnapi = a.optBoolean("nnapi", false),
-                      faceStrength = fs)
+                      faceStrength = fs, dehalo = a.optInt("dehalo", 0), deblur = a.optInt("deblur", 0),
+                      addNoise = a.optInt("addNoise", 0), recoverOriginal = a.optInt("recoverOriginal", 0))
                   cancel = false
                   thread {
                       var face: FaceModel? = null
                       try {
                           val work = File(cacheDir, "work").apply { mkdirs() }
-                          val out = File(work, "result.webm").apply { delete() }
+                          val out = File(media, "result.webm").apply { delete() }
                           val t0 = System.currentTimeMillis()
                           if (ff != null) face = FaceModel(ff, o.nnapi)
                           SrModel(mf, a.optInt("nativeScale", 4), o.nnapi).use { m ->
-                              val done = Engine.enhance(File(cacheDir, "input.mp4").path, out.path, work, m, face, o, { cancel }) { p, s ->
+                              val done = Engine.enhance(File(media, "input.mp4").path, out.path, work, m, face, o, { cancel }) { p, s ->
                                   val el = (System.currentTimeMillis() - t0) / 1000.0
                                   event("progress", JSONObject().put("p", p).put("stage", s).put("eta", if (p > 0.01) el / p - el else -1.0))
                               }
@@ -298,19 +303,23 @@ jobs:
           import kotlin.math.abs
           import kotlin.math.sqrt
 
-          /** All sliders map to a real stage (see README "Slider map"). 0..100 unless noted. */
+          /** Every field drives a real stage. Sliders are 0..100 except deblur (-100..100). */
           data class Opts(
               val scale: Int = 2,          // 1, 2, 3, 4 (final output multiplier)
               val tile: Int = 128,         // lower = less RAM (Low Memory Mode = 64)
               val denoise: Int = 20,       // pre: hqdn3d
               val revertCompression: Int = 30, // pre: deblock
-              val sharpen: Int = 20,       // post: unsharp (small radius)
-              val detailStrength: Int = 100,   // blend: 0 = bicubic base, 100 = pure neural output
+              val sharpen: Int = 20,       // encode: unsharp 5x5
+              val detailStrength: Int = 100,   // blend: 0 = bilinear base, 100 = pure neural output
               val temporal: Int = 40,      // static-region temporal blending
               val previewSec: Int = 0,     // 0 = whole video
               val crf: Int = 18,
               val nnapi: Boolean = false,
-              val faceStrength: Int = 0    // IRIS AI face restoration blend, 0 = off
+              val faceStrength: Int = 0,   // IRIS AI face restoration blend, 0 = off
+              val dehalo: Int = 0,         // limits overshoot around edges vs. the bilinear base
+              val deblur: Int = 0,         // -100 soften .. +100 sharpen (wide radius)
+              val addNoise: Int = 0,       // temporal film grain at encode
+              val recoverOriginal: Int = 0 // mixes original-source texture back into the neural result
           )
 
           /** Tiled super-resolution with an ONNX model that has dynamic H/W axes (NCHW, RGB, 0..1). */
@@ -435,12 +444,41 @@ jobs:
                   val p = s.split("/"); return if (p.size == 2 && p[1].toDouble() != 0.0) p[0].toDouble() / p[1].toDouble() else s.toDoubleOrNull() ?: 30.0
               }
 
-              /** Blend neural output with a bilinear base (Detail Recovery Strength) and apply static-region temporal blending. */
-              private fun post(sr: IntArray, srW: Int, srH: Int, src: Bitmap, k: Float, prev: IntArray?, prevLuma: IntArray?, tAmt: Float, curLuma: IntArray): IntArray {
-                  if (k < 0.999f) {
-                      val base = Bitmap.createScaledBitmap(src, srW, srH, true); val b = IntArray(srW * srH); base.getPixels(b, 0, srW, 0, 0, srW, srH); base.recycle()
-                      for (i in sr.indices) sr[i] = mix(b[i], sr[i], k)
+              /** Dehalo: clamp each channel to the local min/max of the bilinear base, plus an allowed overshoot margin. */
+              private fun dehalo(sr: IntArray, w: Int, h: Int, base: IntArray, amt: Float) {
+                  val m = ((1f - amt) * 48f + 6f).toInt()
+                  for (y in 0 until h) for (x in 0 until w) {
+                      var loR = 255; var hiR = 0; var loG = 255; var hiG = 0; var loB = 255; var hiB = 0
+                      for (dy in -1..1) {
+                          val yy = (y + dy).coerceIn(0, h - 1)
+                          for (dx in -1..1) {
+                              val xx = (x + dx).coerceIn(0, w - 1)
+                              val p = base[yy * w + xx]
+                              val r = p shr 16 and 255; val g = p shr 8 and 255; val b = p and 255
+                              if (r < loR) loR = r
+                              if (r > hiR) hiR = r
+                              if (g < loG) loG = g
+                              if (g > hiG) hiG = g
+                              if (b < loB) loB = b
+                              if (b > hiB) hiB = b
+                          }
+                      }
+                      val i = y * w + x; val p = sr[i]
+                      val r = (p shr 16 and 255).coerceIn(loR - m, hiR + m).coerceIn(0, 255)
+                      val g = (p shr 8 and 255).coerceIn(loG - m, hiG + m).coerceIn(0, 255)
+                      val b = (p and 255).coerceIn(loB - m, hiB + m).coerceIn(0, 255)
+                      sr[i] = (255 shl 24) or (r shl 16) or (g shl 8) or b
                   }
+              }
+
+              /** Blend neural output with a bilinear base (detail strength), limit halos, and blend static regions with the previous frame. */
+              private fun post(sr: IntArray, srW: Int, srH: Int, src: Bitmap, k: Float, dh: Float, prev: IntArray?, prevLuma: IntArray?, tAmt: Float, curLuma: IntArray): IntArray {
+                  val b: IntArray? = if (k < 0.999f || dh > 0f) {
+                      val base = Bitmap.createScaledBitmap(src, srW, srH, true)
+                      val arr = IntArray(srW * srH); base.getPixels(arr, 0, srW, 0, 0, srW, srH); base.recycle(); arr
+                  } else null
+                  if (b != null && k < 0.999f) { for (i in sr.indices) sr[i] = mix(b[i], sr[i], k) }
+                  if (b != null && dh > 0f) dehalo(sr, srW, srH, b, dh)
                   if (prev != null && prevLuma != null && tAmt > 0f) {
                       val sw = src.width; val s = srW / sw
                       for (y in 0 until srH) for (x in 0 until srW) {
@@ -521,6 +559,8 @@ jobs:
                   if (frames.isEmpty()) { lastLog = "No frames decoded"; return false }
                   var prev: IntArray? = null; var prevLuma: IntArray? = null
                   val outW = { w: Int -> w * o.scale }
+                  // Recover Original Details: keep part of the bilinear (original-source) texture in the blend.
+                  val kEff = (o.detailStrength / 100f) * (1f - o.recoverOriginal / 100f * 0.5f)
                   frames.forEachIndexed { n, f ->
                       if (cancelled()) { FFmpegKit.cancel(); return false }
                       val bmp = BitmapFactory.decodeFile(f.path)
@@ -530,7 +570,7 @@ jobs:
                           val p = IntArray(l.size); bmp.getPixels(p, 0, bmp.width, 0, 0, bmp.width, bmp.height)
                           for (i in p.indices) l[i] = ((p[i] shr 16 and 255) * 77 + (p[i] shr 8 and 255) * 150 + (p[i] and 255) * 29) shr 8
                       }
-                      val fin = post(sr, mw, mh, bmp, o.detailStrength / 100f, prev, prevLuma, o.temporal / 100f * .6f, luma)
+                      val fin = post(sr, mw, mh, bmp, kEff, o.dehalo / 100f, prev, prevLuma, o.temporal / 100f * .6f, luma)
                       prev = fin; prevLuma = luma
                       var res = Bitmap.createBitmap(fin, mw, mh, Bitmap.Config.ARGB_8888)
                       if (outW(bmp.width) != mw) res = Bitmap.createScaledBitmap(res, outW(bmp.width), outW(bmp.height), true)
@@ -543,9 +583,14 @@ jobs:
                       progress((n + 1.0) / frames.size, "Frame ${n + 1}/${frames.size}")
                   }
                   progress(1.0, "Encoding")
-                  val sharp = if (o.sharpen > 0) "-vf \"" + fmt("unsharp=5:5:%.2f:5:5:0", o.sharpen / 100.0 * 1.5) + "\"" else ""
+                  val tail = buildList {
+                      if (o.sharpen > 0) add(fmt("unsharp=5:5:%.2f:5:5:0", o.sharpen / 100.0 * 1.5))
+                      if (o.deblur != 0) add(fmt("unsharp=9:9:%.2f:9:9:0", o.deblur / 100.0 * 0.35))
+                      if (o.addNoise > 0) add(fmt("noise=alls=%d:allf=t", (o.addNoise * 0.6).toInt()))
+                  }
+                  val vf = if (tail.isEmpty()) "" else "-vf \"" + tail.joinToString(",") + "\""
                   // Free FFmpeg build has no H.264 encoder -> VP9 + Opus in WebM
-                  val done = sh("-y -framerate $rate -i \"${outDir.path}/%08d.jpg\" -i \"$src\" $t -map 0:v -map 1:a? $sharp -c:v libvpx-vp9 -crf ${o.crf + 12} -b:v 0 -deadline realtime -cpu-used 8 -row-mt 1 -pix_fmt yuv420p -c:a libopus -b:a 128k -shortest \"$dst\"")
+                  val done = sh("-y -framerate $rate -i \"${outDir.path}/%08d.jpg\" -i \"$src\" $t -map 0:v -map 1:a? $vf -c:v libvpx-vp9 -crf ${o.crf + 12} -b:v 0 -deadline realtime -cpu-used 8 -row-mt 1 -pix_fmt yuv420p -c:a libopus -b:a 128k -shortest \"$dst\"")
                   outDir.deleteRecursively(); fr.deleteRecursively()
                   return done
               }
@@ -558,90 +603,166 @@ jobs:
           <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
           <title>TOPAZER AI</title>
           <style>
-          :root{--bg:#101014;--pn:#1a1a21;--bd:#2a2a33;--tx:#ececf1;--mu:#8b8b97;--ac:#a855f7}
-          *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px system-ui,sans-serif;padding:16px 14px 48px}
-          h1{font-size:18px;margin:6px 0 2px;letter-spacing:.06em}.mu{color:var(--mu);font-size:12px}
-          .card{background:var(--pn);border:1px solid var(--bd);border-radius:14px;padding:12px;margin:10px 0}
-          h3{margin:0 0 8px;font-size:12px;color:var(--mu);letter-spacing:.08em;text-transform:uppercase}
+          :root{--bg:#0b0b0f;--pn:#15151c;--pn2:#1c1c26;--bd:#2a2a36;--tx:#f0f0f5;--mu:#8b8b9a;--ac:#a855f7;--ac2:#6d5ef7;--ok:#34d399}
+          *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+          body{margin:0;background:var(--bg);color:var(--tx);font:14px system-ui,sans-serif;padding:0 14px 150px}
+          header{display:flex;align-items:center;justify-content:space-between;padding:16px 0 4px}
+          .logo{font-size:19px;font-weight:800;letter-spacing:.14em}.logo b{color:var(--ac);margin-left:6px}
+          .ver{font-size:11px;color:var(--mu);border:1px solid var(--bd);border-radius:20px;padding:3px 9px}
+          .mu{color:var(--mu);font-size:12px;line-height:1.5}
+          .card{background:var(--pn);border:1px solid var(--bd);border-radius:16px;padding:14px;margin:12px 0}
+          h3{margin:0 0 10px;font-size:11px;color:var(--mu);letter-spacing:.12em;text-transform:uppercase;font-weight:700}
+          h4{margin:14px 0 4px;font-size:12px;color:var(--ac);letter-spacing:.06em}
+          button,select,input[type=text]{background:var(--pn2);color:var(--tx);border:1px solid var(--bd);border-radius:12px;padding:12px;font-size:14px;width:100%}
+          button.p{background:linear-gradient(135deg,var(--ac),var(--ac2));border:0;font-weight:700;letter-spacing:.04em}
+          button:disabled{opacity:.45}
+          .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+          .chip{background:var(--pn2);border:1px solid var(--bd);border-radius:20px;padding:4px 10px;font-size:11px;color:var(--tx)}
+          .chip.pre{cursor:pointer;font-size:12px;padding:7px 13px}.chip.pre.on{background:#a855f722;border-color:var(--ac);color:#e9d5ff}
           .models{display:grid;grid-template-columns:1fr 1fr;gap:8px}
-          .m{border:1px solid var(--bd);border-radius:10px;padding:9px;cursor:pointer}.m.on{border-color:var(--ac);background:#a855f71a}.m.off{opacity:.4}
-          .m b{display:block}.m span{font-size:11px;color:var(--mu)}
-          .r{display:flex;align-items:center;gap:8px;margin:7px 0}.r label{width:128px}.r input[type=range]{flex:1;accent-color:var(--ac)}.r output{width:30px;text-align:right;color:var(--mu)}
-          .r.dis{opacity:.4}
-          button,select,input[type=text]{background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:10px;padding:10px;font-size:14px;width:100%}
-          button.p{background:var(--ac);border:0;font-weight:600}button:disabled{opacity:.5}
-          #bar{height:8px;background:var(--bd);border-radius:4px;overflow:hidden}#bar i{display:block;height:100%;width:0;background:var(--ac)}
-          details summary{cursor:pointer;color:var(--mu)}
-          #err{display:none;background:#3b1219;border:1px solid #7f1d1d;color:#fecaca;border-radius:10px;padding:10px;margin:10px 0;font-size:12px;white-space:pre-wrap;word-break:break-word}
+          .m{border:1px solid var(--bd);border-radius:12px;padding:10px;cursor:pointer;background:var(--pn2)}
+          .m.on{border-color:var(--ac);background:#a855f71f}.m.off{opacity:.38}
+          .m b{display:block;font-size:13px}.m span{font-size:11px;color:var(--mu)}
+          .s{margin:12px 0 4px}.s .t{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
+          .s .t span{font-size:13px}.s .t output{font-size:12px;color:#e9d5ff;background:#a855f722;border-radius:8px;padding:2px 8px;min-width:38px;text-align:center}
+          input[type=range]{width:100%;accent-color:var(--ac);height:28px;margin:0}
+          .seg{display:flex;background:var(--pn2);border:1px solid var(--bd);border-radius:12px;padding:3px;gap:3px}
+          .seg div{flex:1;text-align:center;padding:9px 4px;border-radius:9px;font-size:13px;color:var(--mu);cursor:pointer}
+          .seg div.on{background:var(--ac);color:#fff;font-weight:600}
+          .lab{font-size:12px;color:var(--mu);margin:12px 0 6px}
+          .row{display:flex;gap:8px;align-items:center}.row>*{flex:1}
+          .sw{display:flex;justify-content:space-between;align-items:center;padding:8px 0;font-size:13px}
+          .sw input{width:22px;height:22px;accent-color:var(--ac)}
+          video{width:100%;max-height:260px;background:#000;border-radius:12px;margin-top:10px;display:block}
+          details summary{cursor:pointer;color:var(--mu);font-size:12px;padding:6px 0}
+          details button,details input{margin-top:8px}
+          #err{display:none;background:#3b1219;border:1px solid #7f1d1d;color:#fecaca;border-radius:12px;padding:10px;margin:10px 0;font-size:12px;white-space:pre-wrap;word-break:break-word}
+          #dock{position:fixed;left:0;right:0;bottom:0;background:#0b0b0fee;backdrop-filter:blur(10px);border-top:1px solid var(--bd);padding:10px 14px calc(10px + env(safe-area-inset-bottom,0px))}
+          #bar{height:6px;background:var(--bd);border-radius:4px;overflow:hidden;margin-bottom:6px}#bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--ac),var(--ac2))}
+          .ok{color:var(--ok)}
           </style></head><body>
-          <h1>TOPAZER AI</h1><div class="mu" id="cap">Detecting device…</div>
+          <header><div class="logo">TOPAZER<b>AI</b></div><div class="ver">v1.2 · Neural Enhancement Engine</div></header>
+          <div class="mu" id="cap">Detecting device…</div>
           <div id="err"></div>
 
-          <div class="card"><h3>Input</h3><button id="pick">Select video</button><div class="mu" id="info" style="margin-top:8px"></div></div>
+          <section class="card"><h3>Input</h3>
+           <button id="pick">Select video</button>
+           <div class="chips" id="chips"></div>
+           <div id="pvbox" hidden>
+            <video id="vid" controls playsinline></video>
+            <div class="seg" id="ba" style="margin-top:10px" hidden><div data-v="before" class="on">Before</div><div data-v="after">After</div></div>
+            <div class="mu" id="pverr" style="margin-top:6px"></div>
+           </div>
+          </section>
 
-          <div class="card"><h3>Model</h3><div class="models" id="models"></div>
-          <div class="mu" id="mst" style="margin-top:8px"></div>
-          <details style="margin-top:8px"><summary>Add model weights (.onnx)</summary>
-          <button id="imp" style="margin-top:8px">Import .onnx from phone storage</button>
-          <input id="murl" type="text" placeholder="…or paste a direct .onnx URL" style="margin-top:8px">
-          <button id="dl" style="margin-top:8px">Download from URL</button></details></div>
+          <section class="card"><h3>Model</h3><div class="models" id="models"></div>
+           <div class="mu" id="mst" style="margin-top:10px"></div>
+           <details><summary>Model weights</summary>
+            <button id="imp">Import .onnx from phone storage</button>
+            <input id="murl" type="text" placeholder="…or paste a direct .onnx URL">
+            <button id="dl">Download from URL</button></details>
+          </section>
 
-          <div class="card"><h3>IRIS AI · Faces</h3>
-          <div class="mu">Restores faces with a GFPGAN ONNX model (512x512). Finds upright, front-facing faces only. Heavy: test on a few seconds first.</div>
-          <div class="r"><label>Face Enhancement</label><input id="faceStrength" type="range" min="0" max="100" value="0"><output>0</output></div>
-          <div class="mu" id="ist"></div>
-          <details style="margin-top:8px"><summary>Add IRIS weights (iris.onnx)</summary>
-          <button id="iimp" style="margin-top:8px">Import iris.onnx from phone storage</button>
-          <input id="iurl" type="text" value="https://github.com/facefusion/facefusion-assets/releases/download/models/gfpgan_1.4.onnx" style="margin-top:8px">
-          <button id="idl" style="margin-top:8px">Download (about 340 MB, use Wi-Fi)</button></details></div>
+          <section class="card"><h3>Preset</h3>
+           <div class="chips" id="presets" style="margin-top:0"></div>
+           <div class="mu" style="margin-top:8px">Main Iris holds the settings from your Topaz preset (iris-2). Values are mapped to this engine's own stages, so results will differ from Topaz.</div>
+          </section>
 
-          <div class="card"><h3>Output</h3>
-          <div class="r"><label>Upscale</label><select id="scale"><option value="1">Original size (enhance only)</option><option value="2" selected>2x</option><option value="3">3x</option><option value="4">4x</option></select></div>
-          <div class="r"><label>Range</label><select id="prev"><option value="5">First 5 seconds (test)</option><option value="0">Full video</option></select></div>
-          <div class="r"><label>Quality</label><input id="crf" type="range" min="14" max="28" value="18"><output>18</output></div>
-          <div class="mu">Lower number = better quality, bigger file. Output is WebM (VP9). Very large inputs are auto-reduced to fit memory.</div></div>
+          <section class="card"><h3>Enhancement</h3><div id="sl"></div></section>
 
-          <div class="card"><h3>Enhancement</h3><div id="sl"></div>
-          <details><summary>Coming in phase 2</summary><div id="sl2"></div></details>
-          <div class="r"><label>Low Memory Mode</label><input id="lowmem" type="checkbox"></div>
-          <div class="r"><label>NNAPI (GPU/NPU)</label><input id="nnapi" type="checkbox"></div></div>
+          <section class="card"><h3>IRIS AI · Faces</h3>
+           <div class="mu">Restores faces with a GFPGAN ONNX model. Finds upright, front-facing faces only. Heavy: test on a few seconds first.</div>
+           <div id="slf"></div>
+           <div class="mu" id="ist"></div>
+           <details><summary>IRIS weights (iris.onnx)</summary>
+            <button id="iimp">Import iris.onnx from phone storage</button>
+            <input id="iurl" type="text" value="https://github.com/facefusion/facefusion-assets/releases/download/models/gfpgan_1.4.onnx">
+            <button id="idl">Download (about 340 MB, use Wi-Fi)</button></details>
+          </section>
 
-          <button class="p" id="go" disabled>Enhance</button>
-          <div class="mu" id="why" style="margin-top:6px">Keep the app open while processing.</div>
-          <div class="card" id="pg" hidden><div id="bar"><i></i></div><div class="mu" id="pt" style="margin:6px 0"></div><button id="cx">Cancel</button></div>
-          <div class="card" id="res" hidden><h3>Result</h3><div id="rname"></div><div class="mu">Saved in Movies/TOPAZER</div><button class="p" id="open" style="margin-top:8px">Open video</button></div>
+          <section class="card"><h3>Output</h3>
+           <div class="lab">Upscale</div><div class="seg" id="sc"></div>
+           <div class="lab">Range</div><div class="seg" id="rg"></div>
+           <div class="s"><div class="t"><span>Quality (CRF)</span><output id="crf_v">18</output></div><input id="crf" type="range" min="14" max="28" value="18"></div>
+           <div class="mu">Lower = better quality, bigger file. Output is WebM (VP9). Very large inputs are auto-reduced to fit memory.</div>
+          </section>
+
+          <section class="card"><h3>Performance</h3>
+           <div class="sw"><span>Low Memory Mode</span><input id="lowmem" type="checkbox"></div>
+           <div class="sw"><span>NNAPI (GPU/NPU)</span><input id="nnapi" type="checkbox"></div>
+          </section>
+
+          <section class="card" id="res" hidden><h3>Result</h3><div id="rname" class="ok"></div><div class="mu">Saved in Movies/TOPAZER. Use Before / After above to compare.</div><button class="p" id="open" style="margin-top:10px">Open video</button></section>
+
+          <div id="dock">
+           <div id="pgw" hidden><div id="bar"><i></i></div><div class="mu" id="pt" style="margin-bottom:8px"></div></div>
+           <div class="row"><button class="p" id="go" disabled>Enhance</button><button id="cx" hidden style="max-width:110px">Cancel</button></div>
+           <div class="mu" id="why" style="margin-top:6px;text-align:center"></div>
+          </div>
 
           <script>
           const $=i=>document.getElementById(i);
-          function show(m){const e=$('err');e.style.display='block';e.textContent=String(m)}
+          const BASE='https://appassets.androidplatform.net/media/';
+          function show(m){const e=$('err');e.style.display='block';e.textContent=String(m);e.scrollIntoView({block:'center'})}
           window.onerror=(m,s,l)=>{show('JS error: '+m+' (line '+l+')')};
           window.onunhandledrejection=e=>show('Error: '+(e.reason&&e.reason.message||e.reason));
           const cbs={};let seq=0,L={};
           window.__cb=(id,ok,v)=>{const c=cbs[id];delete cbs[id];if(c)ok?c.res(v):c.rej(new Error(v))};
           window.__ev=(n,v)=>L[n]&&L[n](v);
           const T={call:(m,a={})=>new Promise((res,rej)=>{try{if(typeof Android==='undefined')throw new Error('Android bridge missing');const id='c'+(++seq);cbs[id]={res,rej};Android.call(m,JSON.stringify(a),id)}catch(e){rej(e)}}),on:(n,f)=>L[n]=f};
+
           const MODELS=[
            {n:'PROTEUS AI',d:'General video: noise, detail (Real-ESRGAN general-x4v3)',file:'proteus.onnx',native:4,ready:true},
            {n:'GAIA AI',d:'Anime and clean video (realesr-animevideov3)',file:'gaia.onnx',native:4,ready:true},
-           {n:'RHEA AI',d:'Heavy high-quality upscaler: import x4plus ONNX yourself',file:'rhea.onnx',native:4,ready:true},
+           {n:'RHEA AI',d:'Heavy upscaler: import x4plus ONNX yourself',file:'rhea.onnx',native:4,ready:true},
            {n:'ARTEMIS AI',d:'Compression: phase 2',ready:false},
            {n:'PROTEUS XL',d:'Multi-pass: phase 2',ready:false}];
-          let sel=MODELS[0],installed=[],hasVideo=false,last=null;
-          const S=[['denoise','Reduce Noise',20],['revertCompression','Revert Compression',30],['sharpen','Sharpen',20],['detailStrength','Detail Recovery Strength',100],['temporal','Temporal Consistency',40]];
-          ['Recover Original Details','Anti-Alias & Deblur','Dehalo'].forEach(l=>$('sl2').insertAdjacentHTML('beforeend',`<div class="r dis"><label>${l}</label><input type="range" disabled></div>`));
-          S.forEach(([k,l,v])=>$('sl').insertAdjacentHTML('beforeend',`<div class="r"><label>${l}</label><input id="${k}" type="range" min="0" max="100" value="${v}"><output>${v}</output></div>`));
-          document.querySelectorAll('input[type=range]').forEach(e=>e.oninput=()=>e.nextElementSibling&&(e.nextElementSibling.value=e.value));
+          let sel=MODELS[0],installed=[],hasVideo=false,resultReady=false,last=null,scaleV=2,rangeV=5;
+
+          // id, label, min, max, default (defaults = Main Iris preset)
+          const SL=[['revertCompression','Revert Compression',0,100,100],['detailStrength','Detail Recovery Strength',0,100,100],
+           ['recoverOriginal','Recover Original Details',0,100,20],['sharpen','Sharpen',0,100,15],['denoise','Reduce Noise',0,100,8],
+           ['dehalo','Dehalo',0,100,4],['deblur','Deblur',-100,100,-100],['addNoise','Add Noise',0,100,0],['temporal','Temporal Consistency',0,100,40]];
+          const SLF=[['faceStrength','Face Enhancement',0,100,70]];
+          const PRESETS={
+           'Main Iris':{revertCompression:100,detailStrength:100,recoverOriginal:20,sharpen:15,denoise:8,dehalo:4,deblur:-100,addNoise:0,temporal:40,faceStrength:70},
+           'Clean Up':{revertCompression:60,detailStrength:100,recoverOriginal:10,sharpen:20,denoise:25,dehalo:10,deblur:0,addNoise:0,temporal:50,faceStrength:0},
+           'Anime':{revertCompression:40,detailStrength:100,recoverOriginal:0,sharpen:25,denoise:15,dehalo:20,deblur:10,addNoise:0,temporal:30,faceStrength:0},
+           'Neutral':{revertCompression:0,detailStrength:100,recoverOriginal:0,sharpen:0,denoise:0,dehalo:0,deblur:0,addNoise:0,temporal:0,faceStrength:0}};
+          function slider(box,[k,l,mn,mx,v]){box.insertAdjacentHTML('beforeend',`<div class="s"><div class="t"><span>${l}</span><output id="${k}_v">${v}</output></div><input id="${k}" type="range" min="${mn}" max="${mx}" value="${v}"></div>`)}
+          SL.forEach(s=>slider($('sl'),s));SLF.forEach(s=>slider($('slf'),s));
+          document.querySelectorAll('input[type=range]').forEach(e=>e.oninput=()=>{const o=$(e.id+'_v');if(o)o.textContent=e.value;markPreset()});
+          function setVals(p){Object.keys(p).forEach(k=>{const e=$(k);if(e){e.value=p[k];$(k+'_v').textContent=p[k]}})}
+          let curPreset='Main Iris';
+          function drawPresets(){$('presets').innerHTML='';Object.keys(PRESETS).forEach(n=>{const d=document.createElement('div');d.className='chip pre'+(n===curPreset?' on':'');d.textContent=n;d.onclick=()=>{curPreset=n;setVals(PRESETS[n]);drawPresets()};$('presets').appendChild(d)})}
+          function markPreset(){const p=PRESETS[curPreset];if(!p)return;for(const k in p){if(+$(k).value!==p[k]){curPreset='';drawPresets();return}}}
+          drawPresets();
+
+          function seg(id,opts,def,fn){const b=$(id);const draw=v=>{b.innerHTML='';opts.forEach(([val,lab])=>{const d=document.createElement('div');d.textContent=lab;d.className=val===v?'on':'';d.onclick=()=>{fn(val);draw(val)};b.appendChild(d)})};draw(def)}
+          seg('sc',[[1,'Original'],[2,'2x'],[3,'3x'],[4,'4x']],2,v=>scaleV=v);
+          seg('rg',[[5,'First 5 s (test)'],[0,'Full video']],5,v=>rangeV=v);
+          $('crf').oninput=()=>$('crf_v').textContent=$('crf').value;
+
+          function setView(v){const vid=$('vid'),t=vid.currentTime||0;vid.src=BASE+(v==='after'?'result.webm':'input.mp4')+'?'+Date.now();
+           vid.onloadedmetadata=()=>{try{vid.currentTime=Math.min(t,vid.duration||t)}catch(e){}};
+           $('pverr').textContent='';vid.onerror=()=>{$('pverr').textContent='Preview not available for this format.'};
+           document.querySelectorAll('#ba div').forEach(d=>d.className=d.dataset.v===v?'on':'')}
+          document.querySelectorAll('#ba div').forEach(d=>d.onclick=()=>setView(d.dataset.v));
+
           function draw(){$('models').innerHTML='';MODELS.forEach(m=>{const d=document.createElement('div');d.className='m'+(m===sel?' on':'')+(m.ready?'':' off');d.innerHTML=`<b>${m.n}</b><span>${m.d}</span>`;d.onclick=()=>{if(m.ready){sel=m;draw()}};$('models').appendChild(d)});
            const has=installed.includes(sel.file);
-           $('mst').textContent=has?'Weights installed ✓':'Weights missing: '+sel.file+' (use Add model weights)';
-           $('ist').textContent=installed.includes('iris.onnx')?'IRIS weights installed ✓':'IRIS weights missing: add iris.onnx below';
+           $('mst').textContent=has?'Weights installed ✓':'Weights missing: '+sel.file+' (open Model weights)';
+           $('ist').textContent=installed.includes('iris.onnx')?'IRIS weights installed ✓':'IRIS weights missing: add iris.onnx (needed when Face Enhancement is above 0).';
            $('go').disabled=!(hasVideo&&has);
            $('why').textContent=!hasVideo?'Select a video first.':!has?'Install weights for the selected model first.':'Keep the app open while processing.'}
           async function refresh(){try{const c=await T.call('capabilities');installed=c.installed;$('cap').textContent=`${c.cores} cores · ${c.ramMB} MB RAM`;$('lowmem').checked=c.lowMemory;draw()}catch(e){show('Startup error: '+e.message)}}
           refresh();
-          $('pick').onclick=async()=>{try{const v=await T.call('pickVideo');hasVideo=true;
-           const w=v.width?`${v.width}×${v.height} · ${v.fps} fps · ${Math.round(v.bitrate/1000)} kb/s · ${(+v.duration).toFixed(1)} s · ${(v.size/1048576).toFixed(1)} MB`:`Video loaded (${v.copiedMB} MB). Details could not be read, processing may still work.`;
-           $('info').textContent=w;draw()}catch(e){if(e.message!='cancelled')show(e.message)}};
+
+          function fpsTxt(f){const p=String(f).split('/');return p.length==2&&+p[1]?(+p[0]/+p[1]).toFixed(2).replace(/\.00$/,''):f}
+          $('pick').onclick=async()=>{try{const v=await T.call('pickVideo');hasVideo=true;resultReady=false;$('res').hidden=true;$('ba').hidden=true;
+           const ch=[];if(v.width){ch.push(v.width+'×'+v.height,fpsTxt(v.fps)+' fps',Math.round(v.bitrate/1000)+' kb/s',(+v.duration).toFixed(1)+' s',(v.size/1048576).toFixed(1)+' MB')}else ch.push('Loaded '+v.copiedMB+' MB (details unreadable)');
+           $('chips').innerHTML=ch.map(c=>`<span class="chip">${c}</span>`).join('');
+           $('pvbox').hidden=false;setView('before');draw()}catch(e){if(e.message!='cancelled')show(e.message)}};
           async function addW(file){try{await T.call('importModel',{name:file});await refresh()}catch(e){if(e.message!='cancelled')show(e.message)}}
           async function getW(file,url,box){try{box.textContent='Downloading…';await T.call('downloadModel',{url:url,name:file});await refresh()}catch(e){show('Download failed: '+e.message);draw()}}
           $('imp').onclick=()=>addW(sel.file);
@@ -653,11 +774,11 @@ jobs:
           $('go').onclick=async()=>{
            const fs=+$('faceStrength').value;
            if(fs>0&&!installed.includes('iris.onnx')){show('IRIS weights are missing. Add iris.onnx in the IRIS AI card, or set Face Enhancement to 0.');return}
-           const o={modelFile:sel.file,nativeScale:sel.native,scale:+$('scale').value,previewSec:+$('prev').value,crf:+$('crf').value,tile:$('lowmem').checked?64:128,nnapi:$('nnapi').checked,faceStrength:fs};
-           S.forEach(([k])=>o[k]=+$(k).value);
-           $('err').style.display='none';$('pg').hidden=false;$('res').hidden=true;$('go').disabled=true;
-           try{last=await T.call('enhance',o);$('rname').textContent=last.name;$('res').hidden=false}catch(e){if(e.message!='cancelled')show(e.message)}
-           $('pg').hidden=true;draw()};
+           const o={modelFile:sel.file,nativeScale:sel.native,scale:scaleV,previewSec:rangeV,crf:+$('crf').value,tile:$('lowmem').checked?64:128,nnapi:$('nnapi').checked};
+           SL.concat(SLF).forEach(([k])=>o[k]=+$(k).value);
+           $('err').style.display='none';$('pgw').hidden=false;$('cx').hidden=false;$('go').disabled=true;
+           try{last=await T.call('enhance',o);$('rname').textContent=last.name;$('res').hidden=false;resultReady=true;$('ba').hidden=false;setView('after')}catch(e){if(e.message!='cancelled')show(e.message)}
+           $('pgw').hidden=true;$('cx').hidden=true;draw()};
           $('cx').onclick=()=>T.call('cancel');
           $('open').onclick=()=>last&&T.call('openFile',{uri:last.uri});
           </script></body></html>
