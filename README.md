@@ -47,8 +47,8 @@ jobs:
                   applicationId 'ai.topazer'
                   minSdk 29
                   targetSdk 34
-                  versionCode 3
-                  versionName '1.2'
+                  versionCode 4
+                  versionName '1.3'
                   ndk { abiFilters 'arm64-v8a' }
               }
               compileOptions {
@@ -73,6 +73,8 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET" />
               <application
                   android:label="TOPAZER AI"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
                   android:allowBackup="false"
                   android:largeHeap="true"
                   android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
@@ -88,6 +90,31 @@ jobs:
               </application>
           </manifest>
           TZEOF4
+          mkdir -p app/src/main/res/values app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+          cat > app/src/main/res/values/colors.xml <<'TZEOF9'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#0B0B0F</color>
+          </resources>
+          TZEOF9
+          cat > app/src/main/res/drawable/ic_launcher_foreground.xml <<'TZEOF10'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#A855F7" android:pathData="M54,22 L82,38 L82,70 L54,86 L26,70 L26,38 Z" />
+              <path android:fillColor="#7C5CF7" android:pathData="M54,22 L82,38 L54,54 L26,38 Z" />
+              <path android:fillColor="#FFFFFF" android:pathData="M40,40 L68,40 L68,48 L58,48 L58,72 L50,72 L50,48 L40,48 Z" />
+          </vector>
+          TZEOF10
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'TZEOF11'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          TZEOF11
+          cp app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
           mkdir -p app/src/main/java/ai/topazer
           cat > app/src/main/java/ai/topazer/MainActivity.kt <<'TZEOF5'
           package ai.topazer
@@ -109,7 +136,9 @@ jobs:
           import androidx.appcompat.app.AppCompatActivity
           import androidx.webkit.WebViewAssetLoader
           import androidx.webkit.WebViewClientCompat
+          import ai.onnxruntime.OrtEnvironment
           import com.arthenica.ffmpegkit.FFmpegKit
+          import com.arthenica.ffmpegkit.ReturnCode
           import org.json.JSONArray
           import org.json.JSONObject
           import java.io.File
@@ -229,6 +258,22 @@ jobs:
                                       } }
                                       tmp.renameTo(File(models, name)); ok(cb, JSONObject())
                                   } catch (e: Throwable) { fail(cb, e.message ?: "download failed") }
+                              }
+                              "diag" -> thread {
+                                  val r = JSONObject()
+                                  try {
+                                      val sx = FFmpegKit.execute("-hide_banner -encoders")
+                                      val log = sx.allLogsAsString ?: ""
+                                      r.put("ffmpegOk", ReturnCode.isSuccess(sx.returnCode))
+                                      r.put("vp9", log.contains("libvpx-vp9")); r.put("opus", log.contains("libopus"))
+                                  } catch (e: Throwable) { r.put("ffmpegError", e.toString()) }
+                                  try { OrtEnvironment.getEnvironment(); r.put("onnxOk", true) } catch (e: Throwable) { r.put("onnxError", e.toString()) }
+                                  r.put("models", JSONArray((models.list() ?: emptyArray()).map { it + " " + File(models, it).length() / 1048576 + "MB" }))
+                                  val inp = File(media, "input.mp4")
+                                  r.put("inputMB", if (inp.exists()) inp.length() / 1048576 else -1)
+                                  r.put("freeMB", cacheDir.usableSpace / 1048576)
+                                  try { r.put("probe", JSONObject(Engine.probe(inp.path))) } catch (e: Throwable) { r.put("probeError", e.toString()) }
+                                  ok(cb, r)
                               }
                               "enhance" -> enhance(a, cb)
                               "cancel" -> { cancel = true; FFmpegKit.cancel(); ok(cb, JSONObject()) }
@@ -641,7 +686,7 @@ jobs:
           #bar{height:6px;background:var(--bd);border-radius:4px;overflow:hidden;margin-bottom:6px}#bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--ac),var(--ac2))}
           .ok{color:var(--ok)}
           </style></head><body>
-          <header><div class="logo">TOPAZER<b>AI</b></div><div class="ver">v1.2 · Neural Enhancement Engine</div></header>
+          <header><div class="logo">TOPAZER<b>AI</b></div><div class="ver">v1.3 · Neural Enhancement Engine</div></header>
           <div class="mu" id="cap">Detecting device…</div>
           <div id="err"></div>
 
@@ -691,6 +736,8 @@ jobs:
            <div class="sw"><span>Low Memory Mode</span><input id="lowmem" type="checkbox"></div>
            <div class="sw"><span>NNAPI (GPU/NPU)</span><input id="nnapi" type="checkbox"></div>
           </section>
+
+          <section class="card"><h3>Diagnostics</h3><button id="dg">Run diagnostics</button><pre id="dgo" class="mu" style="white-space:pre-wrap;word-break:break-word;margin:8px 0 0"></pre></section>
 
           <section class="card" id="res" hidden><h3>Result</h3><div id="rname" class="ok"></div><div class="mu">Saved in Movies/TOPAZER. Use Before / After above to compare.</div><button class="p" id="open" style="margin-top:10px">Open video</button></section>
 
@@ -766,6 +813,8 @@ jobs:
           async function addW(file){try{await T.call('importModel',{name:file});await refresh()}catch(e){if(e.message!='cancelled')show(e.message)}}
           async function getW(file,url,box){try{box.textContent='Downloading…';await T.call('downloadModel',{url:url,name:file});await refresh()}catch(e){show('Download failed: '+e.message);draw()}}
           $('imp').onclick=()=>addW(sel.file);
+          const _pk=$('pick').onclick;$('pick').onclick=async()=>{$('pick').textContent='Loading video…';try{await _pk()}finally{$('pick').textContent='Select video'}};
+          $('dg').onclick=async()=>{$('dgo').textContent='Running…';try{const r=await T.call('diag');$('dgo').textContent=JSON.stringify(r,null,1)}catch(e){$('dgo').textContent='Failed: '+e.message}};
           $('dl').onclick=()=>getW(sel.file,$('murl').value,$('mst'));
           $('iimp').onclick=()=>addW('iris.onnx');
           $('idl').onclick=()=>getW('iris.onnx',$('iurl').value,$('ist'));
